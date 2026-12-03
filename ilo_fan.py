@@ -9,19 +9,23 @@ Without --speed it stops after fan info. Omit --password to be prompted.
 """
 import argparse
 import getpass
-import os
 import re
 import ssl
 import sys
 import time
 from pathlib import Path
 
-import pexpect
+import paramiko
 import requests
 import urllib3
 from requests.adapters import HTTPAdapter
 
 urllib3.disable_warnings()
+
+# iLO 4 only speaks SHA-1 kex / ssh-rsa, which paramiko 4+ removed.
+if "diffie-hellman-group14-sha1" not in paramiko.Transport._kex_info:
+    sys.exit(f"paramiko {paramiko.__version__} lacks the SHA-1 algorithms iLO 4 needs; "
+             'run: python -m pip install "paramiko<4"')
 
 CONF_DIR = Path.home() / ".config" / "ilo-fan"
 KNOWN_HOSTS = CONF_DIR / "known_hosts"
@@ -156,34 +160,75 @@ def wait_for_ilo(creds, settle):
     sys.exit("iLO did not come back within 300s")
 
 
+class SshTimeout(Exception):
+    pass
+
+
+class SshEOF(Exception):
+    pass
+
+
+class Shell:
+    """A minimal pexpect-like wrapper over a paramiko interactive channel."""
+
+    def __init__(self, client, chan, log):
+        self.client, self.chan, self.log = client, chan, log
+        self.buf = ""
+        self.before = ""
+
+    def sendline(self, line):
+        self.chan.send(line + "\r")
+
+    def expect(self, pattern, timeout=30):
+        rx = re.compile(pattern)
+        end = time.time() + timeout
+        while True:
+            m = rx.search(self.buf)
+            if m:
+                self.before = self.buf[:m.start()]
+                self.buf = self.buf[m.end():]
+                return
+            if self.chan.recv_ready():
+                data = self.chan.recv(65536).decode("utf-8", "replace")
+                self.log.write(data)  # output only, so the password never reaches the log
+                self.log.flush()
+                self.buf += data
+                continue
+            if self.chan.closed or self.chan.exit_status_ready():
+                raise SshEOF()
+            if time.time() > end:
+                raise SshTimeout()
+            time.sleep(0.05)
+
+    def isalive(self):
+        return not self.chan.closed
+
+    def close(self, force=True):
+        self.client.close()
+
+
 def ssh_open(creds, log):
     CONF_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    args = [
-        "-o", "KexAlgorithms=+diffie-hellman-group14-sha1",
-        "-o", "HostKeyAlgorithms=+ssh-rsa",
-        "-o", "PubkeyAuthentication=no",
-        "-o", "PreferredAuthentications=password",
-        "-o", "NumberOfPasswordPrompts=1",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
-        "-o", "ConnectTimeout=20",
-        f"{creds['user']}@{creds['ip']}",
-    ]
-    # The desktop sets SSH_ASKPASS_REQUIRE=prefer, which opens a GUI dialog.
-    env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
-    c = pexpect.spawn("ssh", args, timeout=30, encoding="utf-8", env=env,
-                      codec_errors="replace", dimensions=(50, 200))
-    c.logfile_read = log  # output only, so the password never reaches the log
-    i = c.expect([r"[Pp]assword:", pexpect.EOF, pexpect.TIMEOUT])
-    if i != 0:
-        c.close(force=True)
+    KNOWN_HOSTS.touch(exist_ok=True)
+    client = paramiko.SSHClient()
+    client.load_host_keys(str(KNOWN_HOSTS))
+    # accept-new: unknown keys are saved, changed keys raise BadHostKeyException
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(creds["ip"], username=creds["user"], password=creds["password"],
+                       timeout=20, banner_timeout=30, auth_timeout=30,
+                       look_for_keys=False, allow_agent=False)
+        chan = client.invoke_shell(width=200, height=50)
+        c = Shell(client, chan, log)
+        c.expect(PROMPT, timeout=30)
+        return c
+    except paramiko.BadHostKeyException:
+        client.close()
+        sys.exit(f"iLO host key changed; check it and remove the old entry from {KNOWN_HOSTS}")
+    except (paramiko.SSHException, OSError, SshTimeout, SshEOF) as e:
+        print(f"SSH error: {type(e).__name__}: {e}")
+        client.close()
         return None
-    c.sendline(creds["password"])
-    i = c.expect([PROMPT, r"[Pp]ermission denied", pexpect.EOF, pexpect.TIMEOUT])
-    if i != 0:
-        c.close(force=True)
-        return None
-    return c
 
 
 def ilo_cmd(c, line, timeout=30):
@@ -208,7 +253,7 @@ def cmd_run(args):
     if args.speed is not None and not 0 <= args.speed <= 255:
         sys.exit("--speed must be 0-255")
     creds = get_creds(args)
-    with open(HERE / "ilo_fan.log", "a") as log:
+    with open(HERE / "ilo_fan.log", "a", encoding="utf-8") as log:
         for attempt in range(1, args.retries + 1):
             print(f"=== attempt {attempt}/{args.retries}")
             if not args.no_reset or attempt > 1:
@@ -231,7 +276,7 @@ def cmd_run(args):
                         print(f"> {line}\n{ilo_cmd(c, line)}")
                     print(ilo_cmd(c, "fan info"))
                 return
-            except (pexpect.TIMEOUT, pexpect.EOF) as e:
+            except (SshTimeout, SshEOF, paramiko.SSHException, OSError) as e:
                 print(f"SSH session dropped ({type(e).__name__}); starting over")
             finally:
                 if c.isalive():

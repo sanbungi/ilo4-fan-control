@@ -1,0 +1,14 @@
+[project]
+name = "ilo4-fan-control"
+version = "0.1.0"
+description = "HPE DL160 Gen9 (iLO 4) fan control automation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    # iLO 4 only speaks SHA-1 kex / ssh-rsa, which paramiko 4+ removed.
+    "paramiko>=3.4,<4",
+    "requests>=2.31",
+]
+
+[tool.uv]
+package = false
